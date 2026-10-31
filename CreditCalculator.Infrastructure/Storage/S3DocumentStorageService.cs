@@ -1,5 +1,6 @@
 using Amazon.S3;
 using Amazon.S3.Model;
+using Amazon.S3.Util;
 using CreditCalculator.Application.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -72,10 +73,10 @@ public sealed class S3DocumentStorageService : IDocumentStorageService
 
     private async Task EnsureBucketExistsAsync(CancellationToken cancellationToken)
     {
-        var bucketExists = await _s3Client.DoesS3BucketExistAsync(_options.BucketName);
+        var bucketExists = await AmazonS3Util.DoesS3BucketExistV2Async(_s3Client, _options.BucketName);
         if (!bucketExists)
         {
-            await _s3Client.PutBucketAsync(_options.BucketName);
+            await _s3Client.PutBucketAsync(_options.BucketName, cancellationToken: cancellationToken);
         }
     }
 }

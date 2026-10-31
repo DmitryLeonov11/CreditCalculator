@@ -14,6 +14,7 @@ public interface IAppDbContext
     DbSet<ScoringResult> ScoringResults { get; }
     DbSet<IdempotencyKey> IdempotencyKeys { get; }
     DbSet<PaymentSchedule> PaymentSchedules { get; }
+    DbSet<Document> Documents { get; }
 
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
 }

@@ -41,83 +41,65 @@ public sealed class ExchangeRateService : IExchangeRateService
 
     public async Task UpdateRatesAsync(CancellationToken cancellationToken = default)
     {
-        try
+        // Ставка рефинансирования пишется во все активные продукты.
+        var refinancingRate = await _nbrbClient.GetRefinancingRateAsync(cancellationToken);
+        if (refinancingRate.HasValue)
         {
-            // Получаем ставку рефинансирования
-            var refinancingRate = await _nbrbClient.GetRefinancingRateAsync(cancellationToken);
-            if (refinancingRate.HasValue)
-            {
-                _logger.LogInformation("Получена ставка рефинансирования НБРБ: {Rate}", refinancingRate.Value);
+            _logger.LogInformation("Получена ставка рефинансирования НБРБ: {Rate}", refinancingRate.Value);
 
-                // Обновляем RefinancingRateByn во всех активных продуктах
-                var products = await _dbContext.CreditProducts
-                    .Where(p => p.IsActive)
-                    .ToListAsync(cancellationToken);
-
-                foreach (var product in products)
-                {
-                    product.RefinancingRateByn = refinancingRate.Value;
-                }
-
-                await _dbContext.SaveChangesAsync(cancellationToken);
-            }
-
-            // Получаем курсы валют
-            var rates = await _nbrbClient.GetExchangeRatesAsync(cancellationToken);
-            _logger.LogInformation("Получено {Count} курсов валют от НБРБ", rates.Count);
-
-            var now = DateTime.UtcNow;
-            var existingCodes = await _dbContext.ExchangeRates
-                .AsNoTracking()
-                .Select(rate => rate.CurrencyCode)
+            var products = await _dbContext.CreditProducts
+                .Where(p => p.IsActive)
                 .ToListAsync(cancellationToken);
 
-            var toAdd = new List<ExchangeRate>();
-            var toUpdate = new List<ExchangeRate>();
-
-            foreach (var rate in rates)
+            foreach (var product in products)
             {
-                var entity = new ExchangeRate
-                {
-                    Id = Guid.CreateVersion7(),
-                    CurrencyCode = rate.CurrencyCode,
-                    RateToByn = rate.RateToByn,
-                    UpdatedAt = rate.UpdatedAt,
-                    Source = rate.Source
-                };
-
-                if (existingCodes.Contains(rate.CurrencyCode))
-                {
-                    var existing = await _dbContext.ExchangeRates
-                        .Where(r => r.CurrencyCode == rate.CurrencyCode)
-                        .OrderByDescending(r => r.UpdatedAt)
-                        .FirstOrDefaultAsync(cancellationToken);
-
-                    if (existing != null)
-                    {
-                        existing.RateToByn = rate.RateToByn;
-                        existing.UpdatedAt = rate.UpdatedAt;
-                        existing.Source = rate.Source;
-                        toUpdate.Add(existing);
-                    }
-                }
-                else
-                {
-                    toAdd.Add(entity);
-                }
+                product.RefinancingRateByn = refinancingRate.Value;
             }
 
-            if (toAdd.Count > 0)
-                await _dbContext.ExchangeRates.AddRangeAsync(toAdd, cancellationToken);
-
             await _dbContext.SaveChangesAsync(cancellationToken);
+        }
 
-            _logger.LogInformation("Курсы валют обновлены: добавлено {Added}, обновлено {Updated}", toAdd.Count, toUpdate.Count);
-        }
-        catch (Exception ex)
+        // Курсы валют: все существующие записи читаем одним запросом, а не по запросу
+        // на валюту, и обновляем самую свежую запись каждого кода.
+        var rates = await _nbrbClient.GetExchangeRatesAsync(cancellationToken);
+        _logger.LogInformation("Получено {Count} курсов валют от НБРБ", rates.Count);
+
+        var existing = await _dbContext.ExchangeRates.ToListAsync(cancellationToken);
+        var latestByCode = existing
+            .GroupBy(rate => rate.CurrencyCode, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(
+                group => group.Key,
+                group => group.OrderByDescending(rate => rate.UpdatedAt).First(),
+                StringComparer.OrdinalIgnoreCase);
+
+        var added = 0;
+        var updated = 0;
+        foreach (var rate in rates)
         {
-            _logger.LogError(ex, "Ошибка при обновлении курсов валют от НБРБ");
-            throw;
+            if (latestByCode.TryGetValue(rate.CurrencyCode, out var entity))
+            {
+                entity.RateToByn = rate.RateToByn;
+                entity.UpdatedAt = rate.UpdatedAt;
+                entity.Source = rate.Source;
+                updated++;
+                continue;
+            }
+
+            var newRate = new ExchangeRate
+            {
+                Id = Guid.CreateVersion7(),
+                CurrencyCode = rate.CurrencyCode,
+                RateToByn = rate.RateToByn,
+                UpdatedAt = rate.UpdatedAt,
+                Source = rate.Source
+            };
+            latestByCode[newRate.CurrencyCode] = newRate;
+            _dbContext.ExchangeRates.Add(newRate);
+            added++;
         }
+
+        await _dbContext.SaveChangesAsync(cancellationToken);
+
+        _logger.LogInformation("Курсы валют обновлены: добавлено {Added}, обновлено {Updated}", added, updated);
     }
 }

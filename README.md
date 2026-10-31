@@ -31,7 +31,7 @@ dotnet run --project CreditCalculator.Api
 
 API поднимется на `http://localhost:5288` (профиль `http`) или `https://localhost:7265` (профиль `https`, запускается по умолчанию в Visual Studio/`dotnet run`). Без строки подключения, внешнего адреса `PublicUrl:BaseUrl` или с ключом подписи короче 32 символов приложение не стартует и сообщает, чего не хватает. Полный список настроек с плейсхолдерами — в `CreditCalculator.Api/appsettings.Example.json`.
 
-В dev-режиме при старте применяются миграции и создаются начальные данные: кредитные продукты и тестовый сотрудник `employee@creditcalculator.local` с паролем `Employee123` (задаётся в секции `Seed` файла `appsettings.Development.json`). В продакшене миграции должны применяться отдельным шагом деплоя.
+В dev-режиме при старте применяются миграции и создаются начальные данные: кредитные продукты и тестовый сотрудник `employee@creditcalculator.local` с паролем `Employee123` (задаётся в секции `Seed` файла `appsettings.Development.json`; там же включены `Migrations:ApplyOnStartup` и `Seed:Enabled`). Вне dev-режима миграции и сидинг включаются только явными переменными окружения деплоя — `Migrations__ApplyOnStartup=true` и `Seed__Enabled=true` (см. `docker-compose.yml`), известных тестовых учётных данных при этом не создаётся.
 
 ### Миграции
 
@@ -134,10 +134,15 @@ curl -X POST http://localhost:5288/api/v1/calculator/schedule \
 |---|---|---|
 | `POST` | `/register` | Регистрация клиента. Ответ `202` без тела, ссылка подтверждения пишется в лог — почтовый сервер пока не настроен |
 | `GET` | `/confirm-email?token=...` | Подтверждение email по ссылке из письма (ссылка действует сутки). Ответ `204` |
-| `POST` | `/login` | Вход. До подтверждения email — `403`, при неверной паре email/пароль — `401` |
-| `POST` | `/refresh` | Новая пара токенов по refresh-токену. Старый refresh-токен при этом отзывается |
+| `POST` | `/login` | Вход. До подтверждения email — `403`, при неверной паре email/пароль — `401`. Access-токен — в теле, refresh — в httpOnly-cookie |
+| `POST` | `/refresh` | Ротация пары токенов по httpOnly-cookie. Тело запроса не принимает подменных значений |
+| `POST` | `/logout` | Отзыв refresh-токена в БД и стирание cookie. Ответ `204` |
+| `POST` | `/forgot-password` | Запрос ссылки восстановления пароля. Ответ `202` одинаковый для любого email |
+| `POST` | `/reset-password` | Смена пароля по токену из письма. Ответ `204`, все прочие сессии отзываются |
 
 Ответ на `register` не зависит от того, занят ли email, — иначе через регистрацию можно было бы проверять, у кого есть аккаунт. Если адрес уже зарегистрирован, но не подтверждён, на него повторно уходит ссылка подтверждения; если подтверждён — письмо не отправляется. Поэтому после регистрации клиент показывает всем одну подсказку: «Мы отправили ссылку для подтверждения на ваш email. Если письма нет, а аккаунт с этим адресом у вас уже есть, просто войдите». Ссылка в письме строится от `PublicUrl:BaseUrl`, а не от заголовка `Host` запроса.
+
+Восстановление пароля: по `forgot-password` уходит письмо со ссылкой на страницу фронтенда `/reset-password?token=...` (хост берётся из `PublicUrl:FrontendBaseUrl`, по умолчанию — `BaseUrl` API). Письмо уходит только подтверждённым адресам, ответ всегда одинаковый `202` — по нему нельзя проверить, есть ли аккаунт. Токен живёт час и одноразовый: он привязан к отпечатку текущего хеша пароля, поэтому после смены пароля (в том числе по этому токену) ссылка перестаёт действовать. `reset-password` меняет пароль и отзывает все активные refresh-токены пользователя — перехваченные до смены пароля сессии не работают.
 
 ```jsonc
 // POST /api/v1/auth/register
@@ -146,16 +151,16 @@ curl -X POST http://localhost:5288/api/v1/calculator/schedule \
 // POST /api/v1/auth/login → 200
 {
   "accessToken": "eyJhbGciOiJIUzI1NiIs...",
-  "accessTokenExpiresAt": "2026-09-27T10:15:00+00:00",
-  "refreshToken": "q3Jp0v...",
-  "refreshTokenExpiresAt": "2026-10-04T10:00:00+00:00"
+  "accessTokenExpiresAt": "2026-09-27T10:15:00+00:00"
 }
+// + Set-Cookie: cc_rt=...; HttpOnly; SameSite=Strict; Path=/api/v1/auth
 
-// POST /api/v1/auth/refresh
-{ "refreshToken": "q3Jp0v..." }
+// POST /api/v1/auth/refresh — тело пустое, обновление по cookie cc_rt
 ```
 
 Access-токен живёт 15 минут, refresh-токен — 7 дней. Защищённые эндпоинты ждут заголовок `Authorization: Bearer <accessToken>`. Права проверяются политиками `ClientOnly` и `EmployeeOnly` по роли из токена.
+
+Refresh-токен никогда не попадает в JavaScript: он хранится в httpOnly-cookie (`HttpOnly` — недоступен из скриптов, XSS не может его украсть; `SameSite=Strict` — не уходит с межсайтовыми запросами, CSRF; `Path=/api/v1/auth` — не гоняется на каждый API-запрос; `Secure` в продакшене включён). Фронтенд держит access-токен только в памяти страницы — после перезагрузки сессия восстанавливается тихой ротацией по cookie, без перелогина.
 
 ## Анкета клиента
 
@@ -195,7 +200,17 @@ cd client
 npm run test
 ```
 
-Запускает Vitest с React Testing Library для калькулятора (форма, валидация, пересчёт графика, досрочное погашение). E2E Playwright-тесты — `npm run test:e2e`.
+Запускает Vitest с React Testing Library для калькулятора (форма, валидация, пересчёт графика, досрочное погашение).
+
+E2E Playwright-тесты (`npm run test:e2e`) гоняются против живого стенда: поднимите PostgreSQL и Redis, запустите API (`dotnet run --project CreditCalculator.Api`) и передайте адрес БД для подтверждения email в тесте:
+
+```bash
+# в корне репозитория
+E2E_DATABASE_URL=postgres://e2e:e2e@localhost:5432/creditcalculator \
+  npm run test:e2e --prefix client
+```
+
+Тест регистрирует пользователя, подтверждает email напрямую в БД (письмо в e2e некому получать), и проходит сценарий: вход через UI → анкета → заявка → решение скоринга. Без `E2E_DATABASE_URL` тест скипается. В CI job `e2e` поднимает PostgreSQL и Redis сервисами и гоняет сценарий целиком.
 
 ## Стек
 
@@ -209,9 +224,12 @@ npm run test
 ### VPS с Docker Compose (основной вариант)
 
 1. Клонируйте репозиторий на сервер.
-2. Скопируйте `.env.example` в `.env` и укажите `POSTGRES_PASSWORD`, `JWT_SIGNING_KEY` (минимум 32 символа), а при необходимости `FRONTEND_ORIGIN`, `API_PORT`, `DB_PORT`.
+2. Скопируйте `.env.example` в `.env` и укажите `POSTGRES_PASSWORD`, `JWT_SIGNING_KEY` (минимум 32 символа), `MINIO_ROOT_PASSWORD`, а при необходимости `FRONTEND_ORIGIN`, `API_PORT`, `DB_PORT`.
 3. Запустите: `docker compose up --build -d`.
 4. API будет доступен на порту `API_PORT` (по умолчанию 8080), фронтенд — на `FRONTEND_PORT` (по умолчанию 3000).
+
+API в Compose запускается в окружении Production: без dev-инструментов и без известных тестовых учётных данных. Миграции и справочник кредитных продуктов применяются при старте явно включёнными флагами `Migrations__ApplyOnStartup=true` и `Seed__Enabled=true`. Тестовый сотрудник создаётся только при явно заданных `SEED_EMPLOYEE_EMAIL`/`SEED_EMPLOYEE_PASSWORD` в `.env` — не используйте пароль `Employee123`.
+
 5. Для production-запуска настройте reverse proxy (Nginx/Traefik) с TLS termination и перенаправлением HTTP → HTTPS. Передайте `X-Forwarded-Proto` от доверенного proxy и укажите его IP в `ReverseProxy:KnownProxies`.
 
 
@@ -220,9 +238,8 @@ npm run test
 API предоставляет:
 
 - `GET /health` — health checks (PostgreSQL + Redis), см. `docker-compose.yml`.
-- `GET /metrics` — метрики в формате Prometheus (OpenTelemetry Prometheus exporter).
 
-В `docker-compose.yml` уже поднимаются `prometheus` (порт 9090) и `grafana` (порт 3001). Prometheus сконфигурирован в `monitoring/prometheus.yml` и скрапит эндпоинт `/metrics` API. Grafana доступна с учётными данными из `.env` (`GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`, по умолчанию `admin`/`admin`).
+Экспорт метрик Prometheus пока не подключён: пакет OpenTelemetry.Exporter.PrometheusNet недоступен для .NET 10 (см. историю коммитов). Логи Serilog пишутся в консоль контейнера и в `logs/` — забирайте их с хоста или настройте драйвер логирования Docker (например, в CloudWatch/Loki).
 
 ## Нагрузочное тестирование (k6)
 
@@ -240,14 +257,16 @@ BASE_URL=http://localhost:8080 docker run --rm -i -e BASE_URL grafana/k6 run - <
 
 ## Тестовые аккаунты
 
-При первом запуске (development) создаются начальные данные:
+При локальном запуске в development создаются начальные данные:
 
 | Роль | Email | Пароль |
 |------|-------|--------|
 | Сотрудник | `employee@creditcalculator.local` | `Employee123` |
 | Клиент | создаётся при регистрации через `/api/v1/auth/register` | задаётся при регистрации |
 
-Тестовый сотрудник имеет доступ к очереди заявок, одобрению и отклонению. Клиент регистрируется самостоятельно и подтверждает email по ссылке из лога API.
+На сервере (окружение Production) тестовый сотрудник с известным паролем не создаётся. Чтобы завести сотрудника, задайте в `.env` `SEED_EMPLOYEE_EMAIL` и `SEED_EMPLOYEE_PASSWORD` (секретный пароль) перед первым запуском.
+
+Тестовый сотрудник имеет доступ к очереди заявок, одобрению и отклонению. Клиент регистрируется самостоятельно и подтверждает email по ссылке из письма (в development, пока почтовый сервер не настроен, — из лога API).
 
 ## Персональные данные
 

@@ -22,7 +22,28 @@ const refreshClient = axios.create({
   baseURL: import.meta.env.VITE_API_BASE_URL ?? '/api/v1',
 })
 
+// Refresh-токен приходит и уходит httpOnly-cookie: для прямого (не через
+// прокси) адреса API нужен кросс-доменный запрос с учётными данными.
+refreshClient.defaults.withCredentials = true
+
 let refreshInProgress: Promise<string> | null = null
+
+// Тихая ротация по httpOnly-cookie. Один запрос на все параллельные 401:
+// cookie ротируется за первый же вызов, дубль получил бы 401 и убил бы
+// только что восстановленную сессию.
+export function refreshAccessToken(): Promise<string> {
+  refreshInProgress ??= refreshClient
+    .post<AuthTokensResponse>('/auth/refresh')
+    .then(({ data: tokens }) => {
+      storeTokens(tokens)
+      return tokens.accessToken
+    })
+    .finally(() => {
+      refreshInProgress = null
+    })
+
+  return refreshInProgress
+}
 
 httpClient.interceptors.request.use((config) => {
   const accessToken = getStoredTokens()?.accessToken
@@ -34,14 +55,12 @@ httpClient.interceptors.response.use(
   (response) => response,
   async (error: AxiosError) => {
     const request = error.config as RetriableRequestConfig | undefined
-    const refreshToken = getStoredTokens()?.refreshToken
     const isAuthRequest = request?.url?.includes('/auth/')
 
     if (
       error.response?.status !== 401 ||
       !request ||
       request._retry ||
-      !refreshToken ||
       isAuthRequest
     ) {
       return Promise.reject(error)
@@ -50,20 +69,12 @@ httpClient.interceptors.response.use(
     request._retry = true
 
     try {
-      refreshInProgress ??= refreshClient
-        .post<AuthTokensResponse>('/auth/refresh', { refreshToken })
-        .then(({ data: tokens }) => {
-          storeTokens(tokens)
-          return tokens.accessToken
-        })
-        .finally(() => {
-          refreshInProgress = null
-        })
-
-      const accessToken = await refreshInProgress
+      const accessToken = await refreshAccessToken()
       request.headers.set('Authorization', `Bearer ${accessToken}`)
       return httpClient(request)
     } catch (refreshError) {
+      // Cookie недействительна: сессия истекла, чистим память — AuthProvider
+      // увидит событие и переведёт приложение в разлогиненное состояние.
       clearTokens()
       return Promise.reject(refreshError)
     }

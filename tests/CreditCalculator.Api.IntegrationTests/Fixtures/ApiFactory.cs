@@ -1,5 +1,5 @@
-using CreditCalculator.Api.Services;
 using CreditCalculator.Application.Abstractions;
+using CreditCalculator.Application.Contracts;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -19,7 +19,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
     private readonly PostgreSqlContainer _database = new PostgreSqlBuilder("postgres:17-alpine").Build();
 
     public CapturingEmailSender EmailSender { get; } = new();
-    public CapturingScoringRequestPublisher ScoringRequestPublisher { get; } = new();
+    public InMemoryDocumentStorage DocumentStorage { get; } = new();
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -32,6 +32,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
             ["Jwt:SigningKey"] = "integration-tests-signing-key-not-for-production",
             ["RateLimiting:Auth:PermitLimit"] = "1000",
             ["PublicUrl:BaseUrl"] = PublicBaseUrl,
+            ["PublicUrl:FrontendBaseUrl"] = PublicBaseUrl,
             ["Cors:AllowedOrigins:0"] = AllowedFrontendOrigin,
             ["Cors:AllowedOrigins:1"] = "http://localhost:5173",
             ["Seed:EmployeeEmail"] = SeededEmployeeEmail,
@@ -42,7 +43,7 @@ public sealed class ApiFactory : WebApplicationFactory<Program>, IAsyncLifetime
         {
             services.AddSingleton<IEmailSender>(EmailSender);
             services.AddSingleton<ICacheService, InMemoryCacheService>();
-            services.AddSingleton<IScoringRequestPublisher>(ScoringRequestPublisher);
+            services.AddSingleton<IDocumentStorageService>(DocumentStorage);
         });
     }
 

@@ -44,8 +44,36 @@ public static class EffectiveRateCalculator
     private static decimal PresentValue(IReadOnlyList<PaymentScheduleItem> payments, decimal monthlyRate)
     {
         var presentValue = 0m;
-        foreach (var payment in payments)
-            presentValue += payment.Payment / DecimalPow(1m + monthlyRate, payment.Number);
+        var discountFactor = 1m;
+
+        // Платежи идут с номерами 1..N по порядку, поэтому множитель (1 + r)^n растёт
+        // инкрементально — O(N) умножений на вызов вместо O(N^2) возведений в степень.
+        // Если номера неожиданно с пропусками, для такого платежа считаем честную степень.
+        for (var index = 0; index < payments.Count; index++)
+        {
+            var payment = payments[index];
+            decimal factor;
+
+            if (payment.Number == index + 1)
+            {
+                try
+                {
+                    discountFactor *= 1m + monthlyRate;
+                }
+                catch (OverflowException)
+                {
+                    discountFactor = decimal.MaxValue;
+                }
+
+                factor = discountFactor;
+            }
+            else
+            {
+                factor = DecimalPow(1m + monthlyRate, payment.Number);
+            }
+
+            presentValue += payment.Payment / factor;
+        }
 
         return presentValue;
     }

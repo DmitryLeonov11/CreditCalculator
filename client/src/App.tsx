@@ -2,6 +2,8 @@ import { lazy, Suspense } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 import LoginPage from './features/auth/LoginPage'
 import RegisterPage from './features/auth/RegisterPage'
+import ForgotPasswordPage from './features/auth/ForgotPasswordPage'
+import ResetPasswordPage from './features/auth/ResetPasswordPage'
 import { RequireAuth, RequireRole } from './features/auth/RouteGuards'
 import type { UserRole } from './features/auth/authTypes'
 import ApplicationSubmissionPage from './features/applications/ApplicationSubmissionPage'
@@ -22,6 +24,8 @@ function App() {
       <Route path="/" element={<CalculatorPage />} />
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
+      <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+      <Route path="/reset-password" element={<ResetPasswordPage />} />
       <Route element={<RequireAuth />}>
         <Route element={<RequireRole role={clientRole} />}>
           <Route path="/profile" element={<ProfilePage />} />

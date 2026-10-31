@@ -20,8 +20,6 @@ using Scalar.AspNetCore;
 using QuestPDF.Infrastructure;
 using Serilog;
 using StackExchange.Redis;
-using OpenTelemetry;
-using OpenTelemetry.Metrics;
 
 namespace CreditCalculator
 {
@@ -83,8 +81,6 @@ namespace CreditCalculator
                         && options.BelarusianGoodsPdnThreshold <= 0.50m,
                     "Scoring:MinimumLivingWageByn должен быть больше нуля, а Scoring:BelarusianGoodsPdnThreshold — больше 0,25 и не больше 0,50.")
                 .ValidateOnStart();
-            builder.Services.AddOptions<RabbitMqOptions>(RabbitMqOptions.SectionName).ValidateOnStart();
-            builder.Services.AddScoped<IScoringRequestPublisher, ScoringRequestPublisher>();
             builder.Services.AddSignalR();
             builder.Services.AddScoped<IApplicationStatusNotifier, ApplicationStatusNotifier>();
             builder.Services.AddInfrastructure();
@@ -97,7 +93,6 @@ namespace CreditCalculator
             builder.Services.AddAuthRateLimiting();
             builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
             builder.Services.AddProblemDetails();
-            builder.Services.AddOpenTelemetry();
             builder.Services.AddHealthChecks()
                 .AddDbContextCheck<AppDbContext>("postgresql")
                 .AddRedis(sp => sp.GetRequiredService<IConnectionMultiplexer>(), name: "redis");
@@ -144,10 +139,21 @@ namespace CreditCalculator
             {
                 app.MapOpenApi();
                 app.MapScalarApiReference();
+            }
 
-                // В продакшене миграции и начальные данные применяются отдельным шагом деплоя, а не при старте.
+            // Миграции и справочные данные — явный шаг деплоя, а не побочный эффект старта.
+            // В Development включены через appsettings.Development.json, в Production — только
+            // через переменные окружения деплоя (Migrations__ApplyOnStartup, Seed__Enabled).
+            if (app.Configuration.GetValue<bool>("Migrations:ApplyOnStartup"))
+            {
                 await using var scope = app.Services.CreateAsyncScope();
                 await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
+            }
+
+            if (app.Configuration.GetValue<bool>("Seed:Enabled"))
+            {
+                // Тестовый сотрудник создаётся только при явно заданном пароле в Seed.
+                await using var scope = app.Services.CreateAsyncScope();
                 await scope.ServiceProvider.GetRequiredService<DevelopmentDataSeeder>().SeedAsync();
             }
 

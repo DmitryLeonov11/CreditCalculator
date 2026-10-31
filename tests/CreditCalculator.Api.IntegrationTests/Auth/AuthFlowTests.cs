@@ -23,7 +23,7 @@ public class AuthFlowTests
     }
 
     [Fact]
-    public async Task Register_NewEmail_ReturnsAcceptedAndSendsConfirmationLink()
+    public async Task Register_NewEmail_ReturnsAcceptedWithoutLeakingConfirmationLink()
     {
         var email = ApiClientExtensions.UniqueEmail();
 
@@ -31,7 +31,10 @@ public class AuthFlowTests
 
         response.StatusCode.Should().Be(HttpStatusCode.Accepted);
         var body = await response.Content.ReadAsStringAsync();
-        body.Should().Contain("confirmationLink");
+        // Ссылка с токеном уходит только на почту: в ответе её быть не должно,
+        // иначе можно перехватить подтверждение без доступа к почтовому ящику.
+        body.Should().NotContain("confirmationLink");
+        body.Should().NotContain("token");
         _factory.EmailSender.GetConfirmationLink(email).AbsolutePath.Should().Be("/api/v1/auth/confirm-email");
     }
 
@@ -110,19 +113,28 @@ public class AuthFlowTests
     }
 
     [Fact]
-    public async Task Login_AfterEmailConfirmed_ReturnsShortLivedAccessTokenAndRefreshToken()
+    public async Task Login_AfterEmailConfirmed_ReturnsAccessTokenInBodyAndRefreshTokenInHttpOnlyCookie()
     {
         var email = ApiClientExtensions.UniqueEmail();
         await _client.RegisterAsync(email);
         var confirmResponse = await _client.GetAsync(_factory.EmailSender.GetConfirmationLink(email).PathAndQuery);
 
-        var tokens = await _client.LoginAndReadTokensAsync(email);
+        var loginResponse = await _client.LoginAsync(email);
+        var tokens = await loginResponse.ReadAsAsync<AuthTokensResponse>();
 
         confirmResponse.StatusCode.Should().Be(HttpStatusCode.NoContent);
-        tokens.AccessToken.Should().NotBeNullOrEmpty();
-        tokens.RefreshToken.Should().NotBeNullOrEmpty();
+        loginResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        tokens!.AccessToken.Should().NotBeNullOrEmpty();
         tokens.AccessTokenExpiresAt.Should().BeCloseTo(DateTimeOffset.UtcNow.AddMinutes(15), TimeSpan.FromMinutes(1));
-        tokens.RefreshTokenExpiresAt.Should().BeAfter(tokens.AccessTokenExpiresAt);
+
+        // Refresh-токен — только в httpOnly-cookie: XSS не может его украсть,
+        // SameSite=Strict не отдаёт её межсайтовым запросам (CSRF).
+        (await loginResponse.Content.ReadAsStringAsync()).Should().NotContain("refreshToken");
+        // TestServer сериализирует Set-Cookie в нижнем регистре — сравниваем без учёта регистра.
+        var cookieHeader = loginResponse.GetRefreshCookieHeader().ToLowerInvariant();
+        cookieHeader.Should().Contain("httponly");
+        cookieHeader.Should().Contain("samesite=strict");
+        cookieHeader.Should().Contain("path=/api/v1/auth");
     }
 
     [Fact]
@@ -145,33 +157,45 @@ public class AuthFlowTests
     }
 
     [Fact]
-    public async Task Refresh_ValidToken_ReturnsNewTokenPair()
+    public async Task Refresh_ValidCookie_ReturnsNewTokenPairAndRotatesCookie()
     {
-        var tokens = await _client.RegisterConfirmedClientAsync(_factory, ApiClientExtensions.UniqueEmail());
+        var email = ApiClientExtensions.UniqueEmail();
+        var refreshCookie = await RegisterAndCaptureRefreshCookieAsync(email);
 
-        var response = await _client.RefreshAsync(tokens.RefreshToken);
+        var response = await _client.RefreshAsync(refreshCookie);
 
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         var refreshedTokens = await response.ReadAsAsync<AuthTokensResponse>();
         refreshedTokens!.AccessToken.Should().NotBeNullOrEmpty();
-        refreshedTokens.RefreshToken.Should().NotBe(tokens.RefreshToken);
+        // Ротация: старая cookie больше не действует, действует только свежая.
+        response.GetRefreshCookie().Should().NotBe(refreshCookie);
     }
 
     [Fact]
-    public async Task Refresh_AlreadyUsedToken_ReturnsUnauthorized()
+    public async Task Refresh_AlreadyUsedCookie_ReturnsUnauthorized()
     {
-        var tokens = await _client.RegisterConfirmedClientAsync(_factory, ApiClientExtensions.UniqueEmail());
-        await _client.RefreshAsync(tokens.RefreshToken);
+        var email = ApiClientExtensions.UniqueEmail();
+        var refreshCookie = await RegisterAndCaptureRefreshCookieAsync(email);
+        await _client.RefreshAsync(refreshCookie);
 
-        var response = await _client.RefreshAsync(tokens.RefreshToken);
+        var response = await _client.RefreshAsync(refreshCookie);
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 
     [Fact]
-    public async Task Refresh_UnknownToken_ReturnsUnauthorized()
+    public async Task Refresh_UnknownCookie_ReturnsUnauthorized()
     {
-        var response = await _client.RefreshAsync("unknown-refresh-token");
+        var response = await _client.RefreshAsync("unknown-refresh-cookie");
+
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task Refresh_WithoutCookie_ReturnsUnauthorized()
+    {
+        // Пустая cookie и недействительная — один и тот же ответ: по нему ничего не раскрывается.
+        var response = await _client.RefreshAsync();
 
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
@@ -179,8 +203,9 @@ public class AuthFlowTests
     [Fact]
     public async Task RefreshedAccessToken_GrantsAccessToProtectedEndpoint()
     {
-        var tokens = await _client.RegisterConfirmedClientAsync(_factory, ApiClientExtensions.UniqueEmail());
-        var refreshedTokens = await (await _client.RefreshAsync(tokens.RefreshToken)).ReadAsAsync<AuthTokensResponse>();
+        var email = ApiClientExtensions.UniqueEmail();
+        var refreshCookie = await RegisterAndCaptureRefreshCookieAsync(email);
+        var refreshedTokens = await (await _client.RefreshAsync(refreshCookie)).ReadAsAsync<AuthTokensResponse>();
         _client.Authorize(refreshedTokens!);
 
         var response = await _client.GetAsync("/api/v1/profile");
@@ -190,15 +215,33 @@ public class AuthFlowTests
     }
 
     [Fact]
-    public async Task Refresh_SameTokenInParallel_OnlyOneRequestSucceeds()
+    public async Task Refresh_SameCookieInParallel_OnlyOneRequestSucceeds()
     {
-        var tokens = await _client.RegisterConfirmedClientAsync(_factory, ApiClientExtensions.UniqueEmail());
+        var email = ApiClientExtensions.UniqueEmail();
+        var refreshCookie = await RegisterAndCaptureRefreshCookieAsync(email);
 
-        var responses = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => _client.RefreshAsync(tokens.RefreshToken)));
+        var responses = await Task.WhenAll(Enumerable.Range(0, 10).Select(_ => _client.RefreshAsync(refreshCookie)));
 
         responses.Count(response => response.StatusCode == HttpStatusCode.OK).Should().Be(1);
         responses.Where(response => response.StatusCode != HttpStatusCode.OK)
             .Should().OnlyContain(response => response.StatusCode == HttpStatusCode.Unauthorized);
+    }
+
+    [Fact]
+    public async Task Logout_RevokesRefreshCookieAndStoredToken()
+    {
+        var email = ApiClientExtensions.UniqueEmail();
+        var refreshCookie = await RegisterAndCaptureRefreshCookieAsync(email);
+
+        var logoutResponse = await _client.LogoutAsync(refreshCookie);
+
+        logoutResponse.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        // Cookie стёрта, токен в БД отозван: refresh по ней больше не проходит.
+        (await _client.RefreshAsync(refreshCookie)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        await using var scope = _factory.Services.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
+        (await dbContext.RefreshTokens.CountAsync(token => token.User.Email == email && token.RevokedAt == null))
+            .Should().Be(0);
     }
 
     [Fact]
@@ -218,8 +261,8 @@ public class AuthFlowTests
     public async Task Refresh_RemovesRevokedTokensOfUser()
     {
         var email = ApiClientExtensions.UniqueEmail();
-        var tokens = await _client.RegisterConfirmedClientAsync(_factory, email);
-        (await _client.RefreshAsync(tokens.RefreshToken)).EnsureSuccessStatusCode();
+        var refreshCookie = await RegisterAndCaptureRefreshCookieAsync(email);
+        (await _client.RefreshAsync(refreshCookie)).EnsureSuccessStatusCode();
 
         await using var scope = _factory.Services.CreateAsyncScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<IAppDbContext>();
@@ -227,4 +270,141 @@ public class AuthFlowTests
 
         storedTokens.Should().Be(1);
     }
+
+    [Fact]
+    public async Task ForgotPassword_UnknownEmail_ReturnsAcceptedWithoutEmail()
+    {
+        var response = await _client.PostAsJsonAsync(
+            "/api/v1/auth/forgot-password",
+            new ForgotPasswordRequest(ApiClientExtensions.UniqueEmail()));
+
+        // Ответ неотличим от случая существующего аккаунта: перечисление аккаунтов невозможно.
+        response.StatusCode.Should().Be(HttpStatusCode.Accepted);
+    }
+
+    [Fact]
+    public async Task ForgotPassword_UnconfirmedEmail_DoesNotSendResetLink()
+    {
+        var email = ApiClientExtensions.UniqueEmail();
+        await _client.RegisterAsync(email);
+
+        var response = await _client.PostAsJsonAsync(
+            "/api/v1/auth/forgot-password",
+            new ForgotPasswordRequest(email));
+
+        // Неподтверждённым адресам ссылка не уходит: владелец чужого/ошибочного
+        // ящика не получил бы перехват незавершённой регистрации. Письмо подтверждения
+        // регистрации — единственное, что было отправлено на этот адрес.
+        response.StatusCode.Should().Be(HttpStatusCode.Accepted);
+        _factory.EmailSender.HasEmailContaining(email, "Восстановление пароля").Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ForgotPassword_ConfirmedEmail_SendsSingleUseLinkToFrontendPage()
+    {
+        var email = ApiClientExtensions.UniqueEmail();
+        await _client.RegisterConfirmedClientAsync(_factory, email);
+
+        var response = await _client.PostAsJsonAsync(
+            "/api/v1/auth/forgot-password",
+            new ForgotPasswordRequest(email));
+
+        response.StatusCode.Should().Be(HttpStatusCode.Accepted);
+        var link = _factory.EmailSender.GetConfirmationLink(email);
+        // Ссылка ведёт на страницу фронтенда, а не в API.
+        link.AbsolutePath.Should().Be("/reset-password");
+        ExtractResetToken(link).Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task ForgotPassword_ForgedHostHeader_BuildsResetLinkFromConfiguredBaseUrl()
+    {
+        var email = ApiClientExtensions.UniqueEmail();
+        await _client.RegisterConfirmedClientAsync(_factory, email);
+        var client = _factory.CreateClient(new WebApplicationFactoryClientOptions { BaseAddress = new Uri("http://attacker.example") });
+
+        await client.PostAsJsonAsync("/api/v1/auth/forgot-password", new ForgotPasswordRequest(email));
+
+        _factory.EmailSender.GetConfirmationLink(email).GetLeftPart(UriPartial.Authority).Should().Be(ApiFactory.PublicBaseUrl);
+    }
+
+    [Fact]
+    public async Task ResetPassword_ValidToken_ChangesPasswordAndRevokesRefreshTokens()
+    {
+        var email = ApiClientExtensions.UniqueEmail();
+        var refreshCookie = await RegisterAndCaptureRefreshCookieAsync(email);
+        var resetToken = await RequestResetTokenAsync(email);
+
+        var response = await _client.PostAsJsonAsync(
+            "/api/v1/auth/reset-password",
+            new ResetPasswordRequest(resetToken, "NewPassword456"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.NoContent);
+        // Перехваченная до смены пароля refresh-cookie больше не действует.
+        (await _client.RefreshAsync(refreshCookie)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await _client.LoginAsync(email, ApiClientExtensions.ValidPassword)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await _client.LoginAsync(email, "NewPassword456")).StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task ResetPassword_TokenAlreadyUsed_ReturnsBadRequest()
+    {
+        var email = ApiClientExtensions.UniqueEmail();
+        await _client.RegisterConfirmedClientAsync(_factory, email);
+        var resetToken = await RequestResetTokenAsync(email);
+        await _client.PostAsJsonAsync("/api/v1/auth/reset-password", new ResetPasswordRequest(resetToken, "NewPassword456"));
+
+        // Токен одноразовый: штамп хеша пароля уже не совпадает.
+        var response = await _client.PostAsJsonAsync(
+            "/api/v1/auth/reset-password",
+            new ResetPasswordRequest(resetToken, "EvenNewerPassword789"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await _client.LoginAsync(email, "EvenNewerPassword789")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await _client.LoginAsync(email, "NewPassword456")).StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    [Fact]
+    public async Task ResetPassword_ForgedToken_ReturnsBadRequest()
+    {
+        var response = await _client.PostAsJsonAsync(
+            "/api/v1/auth/reset-password",
+            new ResetPasswordRequest("forged-token", "NewPassword456"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [Fact]
+    public async Task ResetPassword_WeakNewPassword_ReturnsBadRequest()
+    {
+        var email = ApiClientExtensions.UniqueEmail();
+        await _client.RegisterConfirmedClientAsync(_factory, email);
+        var resetToken = await RequestResetTokenAsync(email);
+
+        var response = await _client.PostAsJsonAsync(
+            "/api/v1/auth/reset-password",
+            new ResetPasswordRequest(resetToken, "password"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        // Пароль не сменился: вход со старым работает.
+        (await _client.LoginAsync(email, ApiClientExtensions.ValidPassword)).StatusCode.Should().Be(HttpStatusCode.OK);
+    }
+
+    private async Task<string> RegisterAndCaptureRefreshCookieAsync(string email)
+    {
+        await _client.RegisterAsync(email);
+        (await _client.GetAsync(_factory.EmailSender.GetConfirmationLink(email).PathAndQuery)).EnsureSuccessStatusCode();
+        return (await _client.LoginAndCaptureRefreshCookieAsync(email)).RefreshCookie;
+    }
+
+    private async Task<string> RequestResetTokenAsync(string email)
+    {
+        var response = await _client.PostAsJsonAsync("/api/v1/auth/forgot-password", new ForgotPasswordRequest(email));
+        response.StatusCode.Should().Be(HttpStatusCode.Accepted);
+        var link = _factory.EmailSender.GetConfirmationLink(email);
+        return ExtractResetToken(link);
+    }
+
+    private static string ExtractResetToken(Uri link) =>
+        Uri.UnescapeDataString(link.Query.TrimStart('?').Split('=', 2)[1]);
 }

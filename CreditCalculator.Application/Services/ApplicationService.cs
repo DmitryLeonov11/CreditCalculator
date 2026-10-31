@@ -132,8 +132,8 @@ public sealed class ApplicationService : IApplicationService
             profile.Dependents,
             request.DownPaymentAmount);
 
-        application.ChangeStatus(ApplicationStatus.Submitted, userId);
-        application.ChangeStatus(ApplicationStatus.Scoring, userId);
+        application.ChangeStatus(ApplicationStatus.Submitted, userId, changedAt: now);
+        application.ChangeStatus(ApplicationStatus.Scoring, userId, changedAt: now);
 
         var evaluation = _scoringService.Evaluate(application);
         application.Score = evaluation.Score;
@@ -157,7 +157,7 @@ public sealed class ApplicationService : IApplicationService
             ScoringDecision.UnderReview => ApplicationStatus.UnderReview,
             ScoringDecision.Rejected => ApplicationStatus.Rejected,
             _ => throw new ArgumentOutOfRangeException(nameof(evaluation), evaluation.Decision, "Неизвестное решение скоринга.")
-        }, userId);
+        }, userId, changedAt: now);
 
         var clientEmail = await _dbContext.Users
             .Where(user => user.Id == userId)
@@ -228,6 +228,9 @@ public sealed class ApplicationService : IApplicationService
             .Include(application => application.StatusHistory)
             .Include(application => application.CreditProduct)
             .Include(application => application.ScoringResults)
+            // Три коллекции в одном Include дают декартово размножение строк: на странице из 100
+            // заявок это десятки тысяч дубликатов. Разделяем на отдельные запросы.
+            .AsSplitQuery()
             .Where(application => application.UserId == userId)
             .OrderByDescending(application => application.CreatedAt);
 
@@ -394,6 +397,7 @@ public sealed class ApplicationService : IApplicationService
             .Include(application => application.CreditProduct)
             .Include(application => application.ScoringResults)
             .Include(application => application.User)
+            .AsSplitQuery()
             .FirstOrDefaultAsync(
                 application => application.Id == applicationId && application.UserId == userId,
                 cancellationToken)
@@ -457,7 +461,8 @@ public sealed class ApplicationService : IApplicationService
             throw new BusinessRuleException("Заявку нельзя отозвать после принятия решения.", HttpStatusCode.Conflict);
         }
 
-        application.ChangeStatus(ApplicationStatus.Withdrawn, userId);
+        var now = _timeProvider.GetUtcNow();
+        application.ChangeStatus(ApplicationStatus.Withdrawn, userId, changedAt: now);
         _dbContext.ApplicationStatusHistories.Add(application.StatusHistory[^1]);
         await _dbContext.SaveChangesAsync(cancellationToken);
         _logger.LogInformation("Application {ApplicationId} withdrawn by client {UserId}", applicationId, userId);
@@ -495,10 +500,11 @@ public sealed class ApplicationService : IApplicationService
             request.TermMonths,
             firstPaymentDate);
 
+        var now = _timeProvider.GetUtcNow();
         application.Amount = request.Amount;
         application.TermMonths = request.TermMonths;
         application.InterestRate = request.InterestRate;
-        application.ChangeStatus(ApplicationStatus.Approved, employeeId, request.Comment?.Trim());
+        application.ChangeStatus(ApplicationStatus.Approved, employeeId, request.Comment?.Trim(), changedAt: now);
 
         var paymentSchedule = new CreditCalculator.Domain.Entities.PaymentSchedule
         {
@@ -507,7 +513,7 @@ public sealed class ApplicationService : IApplicationService
             FirstPaymentDate = firstPaymentDate,
             TotalPaid = calculatedSchedule.TotalPaid,
             Overpayment = calculatedSchedule.Overpayment,
-            CreatedAt = _timeProvider.GetUtcNow(),
+            CreatedAt = now,
             Payments = calculatedSchedule.Payments.Select(payment => new CreditCalculator.Domain.Entities.PaymentScheduleItem
             {
                 Id = Guid.CreateVersion7(),
@@ -543,7 +549,8 @@ public sealed class ApplicationService : IApplicationService
             .FirstOrDefaultAsync(application => application.Id == applicationId, cancellationToken)
             ?? throw new NotFoundException("Заявка не найдена.");
 
-        application.ChangeStatus(ApplicationStatus.Rejected, employeeId, request.Comment.Trim());
+        var now = _timeProvider.GetUtcNow();
+        application.ChangeStatus(ApplicationStatus.Rejected, employeeId, request.Comment.Trim(), changedAt: now);
         _dbContext.ApplicationStatusHistories.Add(application.StatusHistory[^1]);
         await _dbContext.SaveChangesAsync(cancellationToken);
         _logger.LogInformation("Application {ApplicationId} rejected by employee {EmployeeId}", applicationId, employeeId);

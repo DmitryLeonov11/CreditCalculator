@@ -1,358 +1,58 @@
-import dayjs from 'dayjs'
 import {
   Alert,
   App as AntApp,
   Button,
-  Card,
-  DatePicker,
-  Descriptions,
   Drawer,
   Empty,
   Form,
-  Input,
-  InputNumber,
-  Modal,
   Pagination,
-  Select,
-  Spin,
   Table,
-  Tag,
   Typography,
 } from 'antd'
 import type { TableColumnsType } from 'antd'
-import {
-  ArrowClockwise,
-  CheckCircle,
-  Funnel,
-  MagnifyingGlass,
-  XCircle,
-} from '@phosphor-icons/react'
+import { ArrowClockwise } from '@phosphor-icons/react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useMemo, useState } from 'react'
 import type {
-  ApplicationStatus,
   ApproveApplicationRequest,
+  ApplicationStatus,
   EmployeeApplicationListItem,
-  EmployeeApplicationSortField,
   EmployeeApplicationsQuery,
+  EmployeeApplicationSortField,
   RejectApplicationRequest,
 } from '../../api/applications.types'
 import { applicationsApi } from '../../api/applicationsApi'
 import { getApiErrorMessage } from '../../lib/apiErrorMessage'
 import { formatCurrency, formatDate, formatPercent } from '../../lib/formatters'
 import AuthNavigation from '../auth/AuthNavigation'
+import EmployeeApplicationDetails, {
+  type Decision,
+} from './EmployeeApplicationDetails'
+import EmployeeFiltersCard from './EmployeeFiltersCard'
+import {
+  dateFilter,
+  pageSize,
+  type FilterFormValues,
+  type FilterValues,
+} from './filters'
+import { statusTag } from './statusMeta'
+import EmployeeDecisionModal, {
+  type DecisionValues,
+} from './EmployeeDecisionModal'
 import './employee.css'
 
-const pageSize = 10
-
-const statusLabels: Record<ApplicationStatus, string> = {
-  Draft: 'Черновик',
-  Submitted: 'Подана',
-  Scoring: 'Скоринг',
-  AutoApproved: 'Автоодобрена',
-  UnderReview: 'На рассмотрении',
-  Approved: 'Одобрена',
-  Rejected: 'Отклонена',
-  Withdrawn: 'Отозвана',
-}
-
-const statusColors: Record<ApplicationStatus, string> = {
-  Draft: 'default',
-  Submitted: 'blue',
-  Scoring: 'processing',
-  AutoApproved: 'green',
-  UnderReview: 'gold',
-  Approved: 'success',
-  Rejected: 'error',
-  Withdrawn: 'default',
-}
-
-const statusOptions = Object.entries(statusLabels).map(([value, label]) => ({
-  value,
-  label,
-}))
-
-type FilterFormValues = {
-  minAmount?: number
-  maxAmount?: number
-  createdFrom?: dayjs.Dayjs
-  createdTo?: dayjs.Dayjs
-  minScore?: number
-  maxScore?: number
-  status?: ApplicationStatus
-  sortBy: EmployeeApplicationSortField
-  descending: boolean
-}
-
-type FilterValues = Omit<FilterFormValues, 'createdFrom' | 'createdTo'> & {
-  createdFrom?: string
-  createdTo?: string
-}
-
-type DecisionValues = ApproveApplicationRequest & RejectApplicationRequest
-
-function dateFilter(value?: string) {
-  return value ? `${value}T00:00:00.000Z` : undefined
-}
-
-function statusTag(status: ApplicationStatus) {
-  return <Tag color={statusColors[status]}>{statusLabels[status]}</Tag>
-}
-
-function EmployeeApplicationDetails({
-  applicationId,
-  onDecision,
-}: {
-  applicationId: string
-  onDecision: (decision: 'approve' | 'reject') => void
-}) {
-  const detailsQuery = useQuery({
-    queryKey: ['employee-application', applicationId],
-    queryFn: ({ signal }) =>
-      applicationsApi.getEmployeeById(applicationId, signal),
-  })
-
-  if (detailsQuery.isPending) {
-    return (
-      <div className="employee-detail-loading">
-        <Spin size="large" />
-        <Typography.Text type="secondary">Загружаем заявку</Typography.Text>
-      </div>
-    )
-  }
-
-  if (detailsQuery.isError || !detailsQuery.data) {
-    return (
-      <Alert
-        type="error"
-        showIcon
-        message="Не удалось загрузить заявку"
-        description={getApiErrorMessage(
-          detailsQuery.error,
-          'Попробуйте обновить данные.',
-        )}
-        action={
-          <Button size="small" onClick={() => void detailsQuery.refetch()}>
-            Повторить
-          </Button>
-        }
-      />
-    )
-  }
-
-  const { application, proposedSchedule, scoringResults } = detailsQuery.data
-  const canApprove =
-    application.status === 'UnderReview' ||
-    application.status === 'AutoApproved'
-
-  return (
-    <div className="employee-detail-content">
-      <div className="employee-detail-title">
-        <div>
-          <Typography.Text className="employee-detail-kicker">
-            ЗАЯВКА
-          </Typography.Text>
-          <Typography.Title level={3}>
-            {application.productName}
-          </Typography.Title>
-        </div>
-        {statusTag(application.status)}
-      </div>
-
-      <Descriptions bordered size="small" column={{ xs: 1, sm: 2 }}>
-        <Descriptions.Item label="Сумма">
-          {formatCurrency(application.amount)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Срок">
-          {application.termMonths} мес.
-        </Descriptions.Item>
-        <Descriptions.Item label="Ставка">
-          {formatPercent(application.interestRate)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Балл скоринга">
-          {application.score ?? 'Нет оценки'}
-        </Descriptions.Item>
-        <Descriptions.Item label="Доход на дату заявки">
-          {application.incomeAtApply === null
-            ? 'Не указан'
-            : formatCurrency(application.incomeAtApply)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Текущие платежи">
-          {application.existingPaymentsAtApply === null
-            ? 'Не указаны'
-            : formatCurrency(application.existingPaymentsAtApply)}
-        </Descriptions.Item>
-        <Descriptions.Item label="Возраст на дату заявки">
-          {application.ageAtApply === null
-            ? 'Не указан'
-            : `${application.ageAtApply} лет`}
-        </Descriptions.Item>
-        <Descriptions.Item label="Подана">
-          {formatDate(application.createdAt)}
-        </Descriptions.Item>
-      </Descriptions>
-
-      <section className="employee-detail-section">
-        <div className="employee-section-heading">
-          <div>
-            <Typography.Text className="employee-detail-kicker">
-              ОБЪЯСНИМОЕ РЕШЕНИЕ
-            </Typography.Text>
-            <Typography.Title level={4}>Результаты скоринга</Typography.Title>
-          </div>
-          {application.score !== null && (
-            <span className="employee-score">
-              {application.score}
-              <small> / 100</small>
-            </span>
-          )}
-        </div>
-        {scoringResults.length === 0 ? (
-          <Empty
-            image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="Результаты ещё не сформированы"
-          />
-        ) : (
-          <div className="employee-scoring-list">
-            {scoringResults.map((result) => (
-              <article className="employee-scoring-item" key={result.ruleCode}>
-                {result.passed ? (
-                  <CheckCircle size={20} weight="regular" aria-hidden="true" />
-                ) : (
-                  <XCircle size={20} weight="regular" aria-hidden="true" />
-                )}
-                <div>
-                  <strong>{result.ruleName}</strong>
-                  <p>{result.details}</p>
-                </div>
-                <span
-                  className={
-                    result.points < 0 ? 'employee-points-negative' : ''
-                  }
-                >
-                  {result.points > 0 ? '+' : ''}
-                  {result.points}
-                </span>
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
-
-      <section className="employee-detail-section">
-        <div className="employee-section-heading">
-          <div>
-            <Typography.Text className="employee-detail-kicker">
-              ПРЕДЛОЖЕНИЕ
-            </Typography.Text>
-            <Typography.Title level={4}>
-              Предварительный график
-            </Typography.Title>
-          </div>
-        </div>
-        <div className="employee-schedule-summary">
-          <div>
-            <span>Первый платёж</span>
-            <strong>{formatDate(proposedSchedule.firstPaymentDate)}</strong>
-          </div>
-          <div>
-            <span>Всего выплат</span>
-            <strong>
-              {formatCurrency(proposedSchedule.schedule.totalPaid)}
-            </strong>
-          </div>
-          <div>
-            <span>Переплата</span>
-            <strong>
-              {formatCurrency(proposedSchedule.schedule.overpayment)}
-            </strong>
-          </div>
-        </div>
-        <div className="employee-schedule-table-wrap">
-          <table className="employee-schedule-table">
-            <thead>
-              <tr>
-                <th>№</th>
-                <th>Дата</th>
-                <th>Платёж</th>
-                <th>Проценты</th>
-                <th>Остаток</th>
-              </tr>
-            </thead>
-            <tbody>
-              {proposedSchedule.schedule.payments.map((payment) => (
-                <tr key={payment.number}>
-                  <td>{payment.number}</td>
-                  <td>{formatDate(payment.date)}</td>
-                  <td>{formatCurrency(payment.payment)}</td>
-                  <td>{formatCurrency(payment.interestPart)}</td>
-                  <td>{formatCurrency(payment.remainingBalance)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      {application.statusHistory.length > 0 && (
-        <section className="employee-detail-section">
-          <div className="employee-section-heading">
-            <div>
-              <Typography.Text className="employee-detail-kicker">
-                ИЗМЕНЕНИЯ
-              </Typography.Text>
-              <Typography.Title level={4}>История статусов</Typography.Title>
-            </div>
-          </div>
-          <div className="employee-history-list">
-            {application.statusHistory.map((entry, index) => (
-              <div
-                className="employee-history-item"
-                key={`${entry.changedAt}-${index}`}
-              >
-                <span>{statusTag(entry.toStatus)}</span>
-                <time>{formatDate(entry.changedAt)}</time>
-                {entry.comment && <p>{entry.comment}</p>}
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {canApprove && (
-        <div className="employee-decision-actions">
-          {application.status === 'UnderReview' && (
-            <Button
-              danger
-              icon={<XCircle size={18} />}
-              onClick={() => onDecision('reject')}
-            >
-              Отклонить
-            </Button>
-          )}
-          <Button
-            type="primary"
-            icon={<CheckCircle size={18} />}
-            onClick={() => onDecision('approve')}
-          >
-            Одобрить
-          </Button>
-        </div>
-      )}
-    </div>
-  )
+const defaultFilters: FilterValues = {
+  sortBy: 'CreatedAt',
+  descending: true,
 }
 
 export default function EmployeeCabinetPage() {
   const { message } = AntApp.useApp()
   const queryClient = useQueryClient()
-  const [filters, setFilters] = useState<FilterValues>({
-    sortBy: 'CreatedAt',
-    descending: true,
-  })
+  const [filters, setFilters] = useState(defaultFilters)
   const [page, setPage] = useState(1)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [decision, setDecision] = useState<'approve' | 'reject' | null>(null)
+  const [decision, setDecision] = useState<Decision | null>(null)
   const [form] = Form.useForm<DecisionValues>()
 
   const query = useMemo<EmployeeApplicationsQuery>(
@@ -489,7 +189,14 @@ export default function EmployeeCabinetPage() {
     setPage(1)
   }
 
-  const openDecision = (nextDecision: 'approve' | 'reject') => {
+  const resetFilters = () => {
+    applyFilters({ sortBy: 'CreatedAt', descending: true })
+    void queryClient.invalidateQueries({
+      queryKey: ['employee-applications'],
+    })
+  }
+
+  const openDecision = (nextDecision: Decision) => {
     if (nextDecision === 'approve' && applicationsQuery.data) {
       const currentItem = applicationsQuery.data.items.find(
         (item) => item.id === selectedId,
@@ -546,93 +253,11 @@ export default function EmployeeCabinetPage() {
         </div>
       </header>
 
-      <Card className="employee-filter-card" bordered={false}>
-        <div className="employee-card-heading">
-          <div className="employee-filter-title">
-            <Funnel size={20} weight="regular" aria-hidden="true" />
-            <div>
-              <strong>Фильтры очереди</strong>
-              <span>Сужайте выборку по условиям заявки</span>
-            </div>
-          </div>
-          <Button
-            icon={<ArrowClockwise size={17} />}
-            onClick={() => {
-              applyFilters({ sortBy: 'CreatedAt', descending: true })
-              void queryClient.invalidateQueries({
-                queryKey: ['employee-applications'],
-              })
-            }}
-          >
-            Сбросить
-          </Button>
-        </div>
-        <Form
-          className="employee-filter-form"
-          layout="vertical"
-          initialValues={{
-            ...filters,
-            createdFrom: filters.createdFrom
-              ? dayjs(filters.createdFrom)
-              : undefined,
-            createdTo: filters.createdTo ? dayjs(filters.createdTo) : undefined,
-          }}
-          onFinish={applyFilters}
-          key={JSON.stringify(filters)}
-        >
-          <Form.Item label="Статус" name="status">
-            <Select
-              allowClear
-              placeholder="Любой статус"
-              options={statusOptions}
-            />
-          </Form.Item>
-          <Form.Item label="Сумма от, BYN" name="minAmount">
-            <InputNumber min={0} precision={2} placeholder="Без ограничения" />
-          </Form.Item>
-          <Form.Item label="Сумма до, BYN" name="maxAmount">
-            <InputNumber min={0} precision={2} placeholder="Без ограничения" />
-          </Form.Item>
-          <Form.Item label="Балл от" name="minScore">
-            <InputNumber min={0} max={100} precision={0} placeholder="0" />
-          </Form.Item>
-          <Form.Item label="Балл до" name="maxScore">
-            <InputNumber min={0} max={100} precision={0} placeholder="100" />
-          </Form.Item>
-          <Form.Item label="Дата от" name="createdFrom">
-            <DatePicker className="employee-date-picker" format="DD.MM.YYYY" />
-          </Form.Item>
-          <Form.Item label="Дата до" name="createdTo">
-            <DatePicker className="employee-date-picker" format="DD.MM.YYYY" />
-          </Form.Item>
-          <Form.Item label="Сортировка" name="sortBy">
-            <Select
-              options={[
-                { value: 'CreatedAt', label: 'Дата подачи' },
-                { value: 'Amount', label: 'Сумма' },
-                { value: 'Score', label: 'Балл скоринга' },
-                { value: 'Status', label: 'Статус' },
-              ]}
-            />
-          </Form.Item>
-          <Form.Item label="Порядок" name="descending">
-            <Select
-              options={[
-                { value: true, label: 'Сначала новые / большие' },
-                { value: false, label: 'Сначала старые / меньшие' },
-              ]}
-            />
-          </Form.Item>
-          <Button
-            className="employee-filter-submit"
-            htmlType="submit"
-            type="primary"
-            icon={<MagnifyingGlass size={18} />}
-          >
-            Применить
-          </Button>
-        </Form>
-      </Card>
+      <EmployeeFiltersCard
+        values={filters}
+        onApply={applyFilters}
+        onReset={resetFilters}
+      />
 
       <section className="employee-results" aria-label="Заявки клиентов">
         {applicationsQuery.isError ? (
@@ -734,107 +359,13 @@ export default function EmployeeCabinetPage() {
         )}
       </Drawer>
 
-      <Modal
-        title={
-          decision === 'approve' ? 'Условия одобрения' : 'Отклонение заявки'
-        }
-        open={decision !== null}
+      <EmployeeDecisionModal
+        decision={decision}
+        form={form}
+        busy={busy}
         onCancel={() => setDecision(null)}
         onOk={() => void submitDecision()}
-        okText={decision === 'approve' ? 'Одобрить заявку' : 'Отклонить заявку'}
-        cancelText="Вернуться"
-        okButtonProps={{ danger: decision === 'reject', loading: busy }}
-        destroyOnClose
-      >
-        {decision === 'reject' ? (
-          <Form form={form} layout="vertical" preserve={false}>
-            <Form.Item
-              label="Комментарий к отказу"
-              name="comment"
-              rules={[
-                {
-                  required: true,
-                  whitespace: true,
-                  message: 'Укажите причину отказа.',
-                },
-                {
-                  max: 1000,
-                  message: 'Комментарий должен быть не длиннее 1000 символов.',
-                },
-              ]}
-            >
-              <Input.TextArea
-                rows={4}
-                maxLength={1000}
-                showCount
-                placeholder="Опишите причину решения"
-              />
-            </Form.Item>
-          </Form>
-        ) : (
-          <Form form={form} layout="vertical" preserve={false}>
-            <Alert
-              className="employee-approval-hint"
-              type="info"
-              showIcon
-              message="Можно скорректировать предложение"
-              description="После одобрения по этим условиям для клиента сохранится график платежей."
-            />
-            <Form.Item
-              label="Сумма, BYN"
-              name="amount"
-              rules={[{ required: true, message: 'Укажите сумму.' }]}
-            >
-              <InputNumber
-                min={0.01}
-                precision={2}
-                className="employee-modal-input"
-              />
-            </Form.Item>
-            <Form.Item
-              label="Срок, месяцев"
-              name="termMonths"
-              rules={[{ required: true, message: 'Укажите срок.' }]}
-            >
-              <InputNumber
-                min={1}
-                max={360}
-                precision={0}
-                className="employee-modal-input"
-              />
-            </Form.Item>
-            <Form.Item
-              label="Ставка, % годовых"
-              name="interestRate"
-              rules={[{ required: true, message: 'Укажите ставку.' }]}
-            >
-              <InputNumber
-                min={0}
-                max={60}
-                precision={2}
-                className="employee-modal-input"
-              />
-            </Form.Item>
-            <Form.Item
-              label="Комментарий клиенту (необязательно)"
-              name="comment"
-              rules={[
-                {
-                  max: 1000,
-                  message: 'Комментарий должен быть не длиннее 1000 символов.',
-                },
-              ]}
-            >
-              <Input.TextArea
-                rows={3}
-                maxLength={1000}
-                showCount
-                placeholder="Например, условия одобрения"
-              />
-            </Form.Item>
-          </Form>
-        )}
-      </Modal>
+      />
     </main>
   )
 }

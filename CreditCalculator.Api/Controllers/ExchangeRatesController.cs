@@ -1,5 +1,7 @@
+using CreditCalculator.Api.Authentication;
 using CreditCalculator.Application.Abstractions;
 using CreditCalculator.Application.Contracts;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
 namespace CreditCalculator.Api.Controllers;
@@ -33,6 +35,7 @@ public sealed class ExchangeRatesController : ControllerBase
     }
 
     [HttpPost("update")]
+    [Authorize(Policy = AuthorizationPolicies.EmployeeOnly)]
     public async Task<ActionResult> Update(CancellationToken cancellationToken)
     {
         await _exchangeRateService.UpdateRatesAsync(cancellationToken);

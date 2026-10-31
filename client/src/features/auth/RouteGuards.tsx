@@ -3,8 +3,14 @@ import type { UserRole } from './authTypes'
 import { useAuth } from './useAuth'
 
 export function RequireAuth() {
-  const { session } = useAuth()
+  const { session, initializing } = useAuth()
   const location = useLocation()
+
+  if (initializing) {
+    // Идёт тихая ротация по httpOnly-cookie после перезагрузки страницы:
+    // редирект на логин сюда мигал бы у пользователя с живой сессией.
+    return <main className="route-message">Проверяем вашу сессию…</main>
+  }
 
   if (!session) {
     return <Navigate to="/login" replace state={{ from: location }} />

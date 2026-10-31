@@ -1,8 +1,6 @@
 export type AuthTokensResponse = {
   accessToken: string
   accessTokenExpiresAt: string
-  refreshToken: string
-  refreshTokenExpiresAt: string
 }
 
 export type LoginRequest = {

@@ -58,6 +58,7 @@ public static class DependencyInjection
         services.AddSingleton<IPasswordHasher, IdentityPasswordHasher>();
         services.AddSingleton<IAccessTokenGenerator, JwtAccessTokenGenerator>();
         services.AddSingleton<IEmailConfirmationTokenService, DataProtectionEmailConfirmationTokenService>();
+        services.AddSingleton<IPasswordResetTokenService, DataProtectionPasswordResetTokenService>();
         services.AddSingleton<IEmailSender, LoggingEmailSender>();
         services.AddScoped<DevelopmentDataSeeder>();
 

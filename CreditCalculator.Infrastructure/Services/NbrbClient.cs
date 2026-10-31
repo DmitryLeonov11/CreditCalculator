@@ -4,7 +4,9 @@ using System.Text.Json;
 
 namespace CreditCalculator.Infrastructure.Services;
 
-public sealed class NbrbClient : IDisposable
+// Typed-клиент из IHttpClientFactory: Dispose не нужен и запрещён — временем жизни
+// HttpClient управляет фабрика, а не потребитель.
+public sealed class NbrbClient
 {
     private readonly HttpClient _httpClient;
     private readonly NbrbOptions _options;
@@ -30,10 +32,38 @@ public sealed class NbrbClient : IDisposable
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
 
-        // НБРБ возвращает объект с полями: Date, Rate, etc.
-        var rate = root.GetProperty("Rate").GetDecimal();
-        var date = root.GetProperty("Date").GetDateTime();
-        return rate;
+        // НБРБ отдаёт историю ставки рефинансирования массивом записей {Date, Value};
+        // на всякий случай поддерживаем и одиночный объект с полем Rate/Value.
+        // Актуальную запись выбираем по дате, а не по порядку элементов.
+        if (root.ValueKind == JsonValueKind.Array)
+        {
+            DateTime? latestDate = null;
+            decimal? latestRate = null;
+            foreach (var item in root.EnumerateArray())
+            {
+                if (!item.TryGetProperty("Date", out var dateElement)
+                    || !item.TryGetProperty("Value", out var valueElement)
+                    || !DateTime.TryParse(dateElement.GetString(), out var date))
+                {
+                    continue;
+                }
+
+                if (latestDate is null || date > latestDate)
+                {
+                    latestDate = date;
+                    latestRate = valueElement.GetDecimal();
+                }
+            }
+
+            return latestRate;
+        }
+
+        if (root.TryGetProperty("Rate", out var rateElement))
+            return rateElement.GetDecimal();
+        if (root.TryGetProperty("Value", out var valueProperty))
+            return valueProperty.GetDecimal();
+
+        return null;
     }
 
     public async Task<IReadOnlyList<NbrbRate>> GetExchangeRatesAsync(CancellationToken cancellationToken = default)
@@ -61,8 +91,6 @@ public sealed class NbrbClient : IDisposable
 
         return rates;
     }
-
-    public void Dispose() => _httpClient.Dispose();
 }
 
 public sealed record NbrbRate(string CurrencyCode, decimal RateToByn, DateTime UpdatedAt, string Source);

@@ -258,6 +258,36 @@ public class ApplicationsTests
     }
 
     [Fact]
+    public async Task CreateApplication_SameIdempotencyKeyInParallel_CreatesOneApplicationAndAnswersBoth()
+    {
+        var client = await CreateClientWithProfileAsync();
+        var product = await GetConsumerProductAsync(client);
+        var request = new CreateApplicationRequest(product.Id, 12_000m, 12);
+        var key = Guid.NewGuid().ToString("N");
+
+        // Гонка упирается в уникальный ключ IdempotencyKeys: побеждает один запрос,
+        // второй получает replay уже созданной заявки, а не 500 и не дубль.
+        var responses = await Task.WhenAll(
+            PostWithIdempotencyKeyAsync(client, request, key),
+            PostWithIdempotencyKeyAsync(client, request, key));
+
+        responses.Should().OnlyContain(response =>
+            response.StatusCode == HttpStatusCode.Created || response.StatusCode == HttpStatusCode.OK);
+        responses.Count(response => response.StatusCode == HttpStatusCode.Created).Should().Be(1);
+        responses.Count(response => response.StatusCode == HttpStatusCode.OK).Should().Be(1);
+
+        var applications = new List<TestApplication>();
+        foreach (var response in responses)
+        {
+            applications.Add((await response.ReadAsAsync<TestApplication>())!);
+        }
+        applications.Should().OnlyContain(application => application.Id == applications[0].Id);
+
+        var page = await (await client.GetAsync("/api/v1/applications")).ReadAsAsync<TestPagedApplication>();
+        page!.TotalCount.Should().Be(1);
+    }
+
+    [Fact]
     public async Task CreateApplication_WithoutProfile_ReturnsNotFound()
     {
         var client = _factory.CreateClient();

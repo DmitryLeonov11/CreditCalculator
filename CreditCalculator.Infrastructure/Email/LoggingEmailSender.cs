@@ -5,7 +5,9 @@ using Microsoft.Extensions.Logging;
 namespace CreditCalculator.Infrastructure.Email;
 
 // Почтовый сервер на этом этапе не настраивается — письмо уходит в лог.
-// Содержимое письма не пишется в лог: оно может содержать ссылку с токеном подтверждения.
+// В Development логируем и тело: ссылка с токеном подтверждения больше не возвращается
+// в HTTP-ответе, а локально без почтового сервера взять её больше неоткуда.
+// Вне Development тело не пишется: токен подтверждения не должен попадать в логи продакшена.
 public sealed class LoggingEmailSender : IEmailSender
 {
     private readonly ILogger<LoggingEmailSender> _logger;
@@ -21,13 +23,12 @@ public sealed class LoggingEmailSender : IEmailSender
     {
         if (_environment.IsDevelopment())
         {
-            if (subject.StartsWith("Изменение статуса заявки", StringComparison.Ordinal))
-                _logger.LogInformation("Письмо для {To} сформировано. Тема: {Subject}. Текст: {Body}", to, subject, body);
-            else
-                _logger.LogInformation("Письмо для {To} сформировано. Тема: {Subject}", to, subject);
+            _logger.LogInformation("Письмо для {To} сформировано. Тема: {Subject}. Текст: {Body}", to, subject, body);
         }
         else
+        {
             _logger.LogWarning("Письмо «{Subject}» не отправлено: почтовый сервер не настроен", subject);
+        }
 
         return Task.CompletedTask;
     }

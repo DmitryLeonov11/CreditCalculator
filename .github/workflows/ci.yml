@@ -71,12 +71,124 @@ jobs:
         run: npm run test
         working-directory: client
 
+  e2e:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+
+    # Живой стенд для Playwright: PostgreSQL и Redis сервисами, API и
+    # vite-dev-сервер поднимаются шагами ниже (vite — сам через playwright webServer).
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: e2e
+          POSTGRES_PASSWORD: e2e
+          POSTGRES_DB: creditcalculator
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U e2e"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      E2E_DATABASE_URL: postgres://e2e:e2e@localhost:5432/creditcalculator
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+        working-directory: client
+
+      - name: Restore and build backend
+        run: |
+          dotnet restore CreditCalculator.slnx
+          dotnet build CreditCalculator.slnx --no-restore --configuration Release
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+        working-directory: client
+
+      - name: Run API
+        # Стенд как в докере, только локально: Development-окружение, миграции и
+        # справочник — явные флаги, НБРБ и дев-сотрудник выключены. Redis поднят
+        # сервисом — без него каждый запрос кэша ждёт таймаута по 5–10 секунд.
+        env:
+          ASPNETCORE_ENVIRONMENT: Development
+          ASPNETCORE_URLS: http://localhost:5288
+          ConnectionStrings__Default: Host=localhost;Port=5432;Database=creditcalculator;Username=e2e;Password=e2e
+          Jwt__SigningKey: e2e-only-signing-key-that-is-long-enough-for-hmac-sha256
+          Migrations__ApplyOnStartup: "true"
+          Seed__Enabled: "true"
+          Nbrb__Enabled: "false"
+          AuthCookies__Secure: "false"
+          RateLimiting__Auth__PermitLimit: "50"
+        run: |
+          dotnet run --project CreditCalculator.Api --no-build \
+            --configuration Release > api.log 2>&1 &
+          echo $! > api.pid
+
+      - name: Wait for API
+        # /health проверяет ещё и Redis, которого в e2e-стенде нет, — ждём по
+        # публичному эндпоинту справочника, который должен вернуть 200.
+        run: |
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://localhost:5288/api/v1/products > /dev/null; then
+              echo "API is up"; exit 0
+            fi
+            sleep 2
+          done
+          echo "API did not start in time"; cat api.log; exit 1
+
+      - name: Run Playwright tests
+        run: npx playwright test
+        working-directory: client
+
+      - name: Stop API
+        if: always()
+        run: |
+          test -f api.pid && kill $(cat api.pid) || true
+
+      - name: Upload API log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-log
+          path: api.log
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: client/playwright-report
   docker-build:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    env:
-      POSTGRES_PASSWORD: ci-only-postgres-password
-      JWT_SIGNING_KEY: ci-only-signing-key-long-enough-for-validation-123456
 
     steps:
       - name: Checkout
@@ -95,8 +207,6 @@ jobs:
       - name: Build and push API Docker image
         run: |
           docker buildx build -f CreditCalculator.Api/Dockerfile \
-            --build-arg POSTGRES_PASSWORD=${{ env.POSTGRES_PASSWORD }} \
-            --build-arg JWT_SIGNING_KEY=${{ env.JWT_SIGNING_KEY }} \
             -t ghcr.io/dmitryleonov11/credit-calculator-api:latest \
             --push .
 

@@ -64,7 +64,7 @@ public class Application
         };
     }
 
-    public void ChangeStatus(ApplicationStatus targetStatus, Guid? changedByUserId = null, string? comment = null)
+    public void ChangeStatus(ApplicationStatus targetStatus, Guid? changedByUserId = null, string? comment = null, DateTimeOffset? changedAt = null)
     {
         if (Status == targetStatus)
         {
@@ -78,9 +78,12 @@ public class Application
                 statusCode: 409);
         }
 
+        // Время передаёт вызывающая сторона через TimeProvider: сущность остаётся без зависимостей,
+        // а тесты домена могут задать время детерминированно.
+        var changedAtValue = changedAt ?? DateTimeOffset.UtcNow;
         var oldStatus = Status;
         Status = targetStatus;
-        UpdatedAt = DateTimeOffset.UtcNow;
+        UpdatedAt = changedAtValue;
 
         StatusHistory.Add(new ApplicationStatusHistory
         {

@@ -1,45 +1,21 @@
 services:
-  prometheus:
-    image: prom/prometheus:latest
-    ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
-    volumes:
-      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
-    command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-    depends_on:
-      api:
-        condition: service_started
-
-  grafana:
-    image: grafana/grafana:latest
-    ports:
-      - "${GRAFANA_PORT:-3001}:3000"
-    environment:
-      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
-    depends_on:
-      prometheus:
-        condition: service_started
-
   minio:
-    image: quay.io/minio/aistor/minio:latest
+    image: minio/minio:latest
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Задайте MINIO_ROOT_PASSWORD в .env (см. .env.example)}
     ports:
       - "${MINIO_PORT:-9000}:9000"
       - "${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio-data:/data
     command: server /data --console-address ":9001"
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 5s
       timeout: 5s
       retries: 10
-
 
   redis:
     image: redis:7-alpine
@@ -48,22 +24,9 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis-data:/data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
-
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    environment:
-      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER:-guest}
-      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD:-guest}
-    ports:
-      - "${RABBITMQ_PORT:-5672}:5672"
-      - "${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -78,6 +41,7 @@ services:
       - "${DB_PORT:-5432}:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U creditcalculator -d creditcalculator"]
       interval: 5s
@@ -88,51 +52,36 @@ services:
     build:
       context: .
       dockerfile: CreditCalculator.Api/Dockerfile
-    restart: on-failure
+    restart: unless-stopped
     ports:
       - "${API_PORT:-8080}:8080"
     environment:
-      - ASPNETCORE_ENVIRONMENT=Development
+      # Production: без сидинга известных тестовых учётных данных и без dev-инструментов.
+      - ASPNETCORE_ENVIRONMENT=Production
       - ASPNETCORE_URLS=http://+:8080
       - Cors__AllowedOrigins__0=${FRONTEND_ORIGIN:-http://localhost:${FRONTEND_PORT:-3000}}
       - PublicUrl__BaseUrl=http://localhost:${API_PORT:-8080}
+      - PublicUrl__FrontendBaseUrl=${FRONTEND_ORIGIN:-http://localhost:${FRONTEND_PORT:-3000}}
       - ConnectionStrings__Default=Host=db;Port=5432;Database=creditcalculator;Username=creditcalculator;Password=${POSTGRES_PASSWORD}
       - Jwt__SigningKey=${JWT_SIGNING_KEY:?Задайте JWT_SIGNING_KEY в .env (см. .env.example)}
-      - RabbitMq__Host=rabbitmq
-      - RabbitMq__Port=5672
-      - RabbitMq__UserName=${RABBITMQ_USER:-guest}
-      - RabbitMq__Password=${RABBITMQ_PASSWORD:-guest}
       - Redis__Host=redis
       - Redis__Port=6379
       - S3__Endpoint=http://minio:9000
       - S3__AccessKey=${MINIO_ROOT_USER:-minioadmin}
-      - S3__SecretKey=${MINIO_ROOT_PASSWORD:-minioadmin}
+      - S3__SecretKey=${MINIO_ROOT_PASSWORD:?Задайте MINIO_ROOT_PASSWORD в .env (см. .env.example)}
       - S3__BucketName=creditcalculator-documents
+      # Миграции и справочник продуктов — явный шаг этого деплоя, а не побочный эффект старта.
+      - Migrations__ApplyOnStartup=true
+      - Seed__Enabled=true
+      # Тестовый сотрудник — только при явной настройке (задайте в .env на сервере):
+      - Seed__EmployeeEmail=${SEED_EMPLOYEE_EMAIL:-}
+      - Seed__EmployeePassword=${SEED_EMPLOYEE_PASSWORD:-}
     depends_on:
       db:
-        condition: service_healthy
-      rabbitmq:
         condition: service_healthy
       redis:
         condition: service_healthy
       minio:
-        condition: service_healthy
-
-  scoring-service:
-    build:
-      context: .
-      dockerfile: CreditCalculator.Scoring.Service/Dockerfile
-    restart: on-failure
-    environment:
-      - ASPNETCORE_ENVIRONMENT=Development
-      - RabbitMq__Host=rabbitmq
-      - RabbitMq__Port=5672
-      - RabbitMq__UserName=${RABBITMQ_USER:-guest}
-      - RabbitMq__Password=${RABBITMQ_PASSWORD:-guest}
-      - Scoring__MinimumLivingWageByn=500
-      - Scoring__BelarusianGoodsPdnThreshold=0.50
-    depends_on:
-      rabbitmq:
         condition: service_healthy
 
   frontend:
@@ -141,6 +90,7 @@ services:
       dockerfile: Dockerfile
     ports:
       - "${FRONTEND_PORT:-3000}:80"
+    restart: unless-stopped
     depends_on:
       api:
         condition: service_started
@@ -149,4 +99,3 @@ volumes:
   db-data:
   redis-data:
   minio-data:
-  prometheus-data:

@@ -57,6 +57,8 @@ export default function LoginPage() {
       footer={
         <>
           Нет аккаунта? <Link to="/register">Зарегистрироваться</Link>
+          <br />
+          Забыли пароль? <Link to="/forgot-password">Восстановить</Link>
         </>
       }
     >

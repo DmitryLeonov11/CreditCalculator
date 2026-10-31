@@ -19,6 +19,7 @@ public sealed class AuthService : IAuthService
     private readonly IPasswordHasher _passwordHasher;
     private readonly IAccessTokenGenerator _accessTokenGenerator;
     private readonly IEmailConfirmationTokenService _emailConfirmationTokenService;
+    private readonly IPasswordResetTokenService _passwordResetTokenService;
     private readonly IEmailSender _emailSender;
     private readonly TimeProvider _timeProvider;
     private readonly JwtOptions _jwtOptions;
@@ -29,6 +30,7 @@ public sealed class AuthService : IAuthService
         IPasswordHasher passwordHasher,
         IAccessTokenGenerator accessTokenGenerator,
         IEmailConfirmationTokenService emailConfirmationTokenService,
+        IPasswordResetTokenService passwordResetTokenService,
         IEmailSender emailSender,
         TimeProvider timeProvider,
         IOptions<JwtOptions> jwtOptions,
@@ -38,6 +40,7 @@ public sealed class AuthService : IAuthService
         _passwordHasher = passwordHasher;
         _accessTokenGenerator = accessTokenGenerator;
         _emailConfirmationTokenService = emailConfirmationTokenService;
+        _passwordResetTokenService = passwordResetTokenService;
         _emailSender = emailSender;
         _timeProvider = timeProvider;
         _jwtOptions = jwtOptions.Value;
@@ -45,7 +48,7 @@ public sealed class AuthService : IAuthService
     }
 
     // Ответ одинаков для нового и занятого email, чтобы по регистрации нельзя было узнать, есть ли у адреса аккаунт.
-    public async Task<string> RegisterAsync(
+    public async Task RegisterAsync(
         RegisterRequest request,
         Func<string, string> buildConfirmationLink,
         CancellationToken cancellationToken = default)
@@ -59,12 +62,12 @@ public sealed class AuthService : IAuthService
             _passwordHasher.Hash(new User(), request.Password);
 
             // Аккаунт не подтверждён — скорее всего, первое письмо потерялось: отправляем ссылку ещё раз.
+            // Подтверждённый аккаунт не трогаем: ответ тот же пустой 202, что и при свободном email.
             if (!existingUser.EmailConfirmed)
             {
                 await SendConfirmationEmailAsync(existingUser, buildConfirmationLink, cancellationToken);
-                return buildConfirmationLink(_emailConfirmationTokenService.CreateToken(existingUser.Id));
             }
-            return string.Empty;
+            return;
         }
 
         var now = _timeProvider.GetUtcNow();
@@ -87,15 +90,13 @@ public sealed class AuthService : IAuthService
         {
             // Параллельный запрос с тем же email успел вставить пользователя первым и сам отправил письмо.
             if (await _dbContext.Users.AnyAsync(existing => existing.Email == email, cancellationToken))
-                return string.Empty;
+                return;
 
             throw;
         }
 
         await SendConfirmationEmailAsync(user, buildConfirmationLink, cancellationToken);
-        var confirmationLink = buildConfirmationLink(_emailConfirmationTokenService.CreateToken(user.Id));
         _logger.LogInformation("Client account registration completed for user {UserId}", user.Id);
-        return confirmationLink;
     }
 
     public async Task ConfirmEmailAsync(string token, CancellationToken cancellationToken = default)
@@ -112,7 +113,7 @@ public sealed class AuthService : IAuthService
         await _dbContext.SaveChangesAsync(cancellationToken);
     }
 
-    public async Task<AuthTokensResponse> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
+    public async Task<IssuedTokens> LoginAsync(LoginRequest request, CancellationToken cancellationToken = default)
     {
         var email = User.NormalizeEmail(request.Email);
         var user = await _dbContext.Users.FirstOrDefaultAsync(user => user.Email == email, cancellationToken);
@@ -142,9 +143,14 @@ public sealed class AuthService : IAuthService
         return tokens;
     }
 
-    public async Task<AuthTokensResponse> RefreshAsync(RefreshTokenRequest request, CancellationToken cancellationToken = default)
+    public async Task<IssuedTokens> RefreshAsync(string? refreshToken, CancellationToken cancellationToken = default)
     {
-        var tokenHash = HashRefreshToken(request.RefreshToken);
+        // Отсутствие cookie и недействительный токен — один и тот же 401:
+        // по ответу refresh нельзя даже проверить, была ли сессия.
+        if (string.IsNullOrEmpty(refreshToken))
+            throw new AuthenticationFailedException("Refresh-токен недействителен или истёк.");
+
+        var tokenHash = HashRefreshToken(refreshToken);
         var storedToken = await _dbContext.RefreshTokens
             .Include(token => token.User)
             .FirstOrDefaultAsync(token => token.Token == tokenHash, cancellationToken);
@@ -167,7 +173,21 @@ public sealed class AuthService : IAuthService
         return tokens;
     }
 
-    private async Task<AuthTokensResponse> IssueTokensAsync(User user, CancellationToken cancellationToken)
+    public async Task LogoutAsync(string? refreshToken, CancellationToken cancellationToken = default)
+    {
+        // Cookie пустая — выход уже совершен, повторно ничего не отвечаем.
+        if (string.IsNullOrEmpty(refreshToken))
+            return;
+
+        var tokenHash = HashRefreshToken(refreshToken);
+        await _dbContext.RefreshTokens
+            .Where(token => token.Token == tokenHash && token.RevokedAt == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(token => token.RevokedAt, _timeProvider.GetUtcNow()),
+                cancellationToken);
+    }
+
+    private async Task<IssuedTokens> IssueTokensAsync(User user, CancellationToken cancellationToken)
     {
         var now = _timeProvider.GetUtcNow();
 
@@ -189,7 +209,59 @@ public sealed class AuthService : IAuthService
         });
         await _dbContext.SaveChangesAsync(cancellationToken);
 
-        return new AuthTokensResponse(accessToken.Token, accessToken.ExpiresAt, refreshToken, refreshTokenExpiresAt);
+        return new IssuedTokens(accessToken.Token, accessToken.ExpiresAt, refreshToken, refreshTokenExpiresAt);
+    }
+
+    public async Task ForgotPasswordAsync(
+        ForgotPasswordRequest request,
+        Func<string, string> buildResetLink,
+        CancellationToken cancellationToken = default)
+    {
+        var email = User.NormalizeEmail(request.Email);
+        var user = await _dbContext.Users.FirstOrDefaultAsync(user => user.Email == email, cancellationToken);
+
+        if (user is null || !user.EmailConfirmed)
+        {
+            // Хешируем впустую, чтобы занятый/свободный email не отличался по времени ответа.
+            // Неподтверждённым адресам ссылку не шлём: она дала бы владельцу почтового ящика
+            // (возможно, чужого) перехват незавершённой регистрации.
+            _passwordHasher.Hash(new User(), "timing-equalization");
+            return;
+        }
+
+        var resetLink = buildResetLink(_passwordResetTokenService.CreateToken(
+            user.Id,
+            Stamp(user.PasswordHash)));
+        await _emailSender.SendAsync(
+            user.Email,
+            "Восстановление пароля в кредитном калькуляторе",
+            $"Чтобы задать новый пароль, перейдите по ссылке: {resetLink}",
+            cancellationToken);
+    }
+
+    public async Task ResetPasswordAsync(ResetPasswordRequest request, CancellationToken cancellationToken = default)
+    {
+        var payload = _passwordResetTokenService.Read(request.Token);
+        var user = payload is null
+            ? null
+            : await _dbContext.Users.FirstOrDefaultAsync(user => user.Id == payload.Value.UserId, cancellationToken);
+
+        // Штамп не совпал — токеном уже пользовались или пароль менялся после письма.
+        if (user is null || Stamp(user.PasswordHash) != payload.Value.PasswordStamp)
+            throw new BusinessRuleException("Ссылка для восстановления пароля недействительна или устарела.");
+
+        user.PasswordHash = _passwordHasher.Hash(user, request.NewPassword);
+
+        // Смена пароля аннулирует все прочие сессии: отзываем активные refresh-токены,
+        // перехваченный до смены пароля токен больше не работает.
+        var revoked = await _dbContext.RefreshTokens
+            .Where(token => token.UserId == user.Id && token.RevokedAt == null)
+            .ExecuteUpdateAsync(
+                setters => setters.SetProperty(token => token.RevokedAt, _timeProvider.GetUtcNow()),
+                cancellationToken);
+
+        await _dbContext.SaveChangesAsync(cancellationToken);
+        _logger.LogInformation("Password reset completed for user {UserId}: {RevokedTokens} sessions revoked", user.Id, revoked);
     }
 
     private Task SendConfirmationEmailAsync(User user, Func<string, string> buildConfirmationLink, CancellationToken cancellationToken)
@@ -204,4 +276,9 @@ public sealed class AuthService : IAuthService
 
     private static string HashRefreshToken(string refreshToken) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(refreshToken)));
+
+    // Отпечаток хеша пароля: не раскрывает сам хеш, но меняется вместе с паролем —
+    // по нему токен восстановления делается одноразовым.
+    private static string Stamp(string passwordHash) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(passwordHash)));
 }
