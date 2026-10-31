@@ -241,14 +241,19 @@ public sealed class AuthService : IAuthService
 
     public async Task ResetPasswordAsync(ResetPasswordRequest request, CancellationToken cancellationToken = default)
     {
+        // Одинаковая причина для внешнего мира: по ответу нельзя понять,
+        // что именно не так — токен, пользователь или штамп пароля.
+        const string invalidLink = "Ссылка для восстановления пароля недействительна или устарела.";
+
         var payload = _passwordResetTokenService.Read(request.Token);
-        var user = payload is null
-            ? null
-            : await _dbContext.Users.FirstOrDefaultAsync(user => user.Id == payload.Value.UserId, cancellationToken);
+        if (payload is null)
+            throw new BusinessRuleException(invalidLink);
+
+        var user = await _dbContext.Users.FirstOrDefaultAsync(user => user.Id == payload.Value.UserId, cancellationToken);
 
         // Штамп не совпал — токеном уже пользовались или пароль менялся после письма.
         if (user is null || Stamp(user.PasswordHash) != payload.Value.PasswordStamp)
-            throw new BusinessRuleException("Ссылка для восстановления пароля недействительна или устарела.");
+            throw new BusinessRuleException(invalidLink);
 
         user.PasswordHash = _passwordHasher.Hash(user, request.NewPassword);
 
