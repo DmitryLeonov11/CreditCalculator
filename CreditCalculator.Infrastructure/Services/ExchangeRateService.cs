@@ -1,6 +1,5 @@
 using CreditCalculator.Application.Abstractions;
 using CreditCalculator.Domain.Entities;
-using CreditCalculator.Infrastructure.Persistence;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
@@ -8,12 +7,12 @@ namespace CreditCalculator.Infrastructure.Services;
 
 public sealed class ExchangeRateService : IExchangeRateService
 {
-    private readonly AppDbContext _dbContext;
+    private readonly IAppDbContext _dbContext;
     private readonly NbrbClient _nbrbClient;
     private readonly ILogger<ExchangeRateService> _logger;
 
     public ExchangeRateService(
-        AppDbContext dbContext,
+        IAppDbContext dbContext,
         NbrbClient nbrbClient,
         ILogger<ExchangeRateService> logger)
     {

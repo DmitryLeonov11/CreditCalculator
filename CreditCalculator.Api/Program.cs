@@ -82,12 +82,11 @@ namespace CreditCalculator
                     "Scoring:MinimumLivingWageByn должен быть больше нуля, а Scoring:BelarusianGoodsPdnThreshold — больше 0,25 и не больше 0,50.")
                 .ValidateOnStart();
             builder.Services.AddSignalR();
-            builder.Services.AddScoped<IApplicationStatusNotifier, ApplicationStatusNotifier>();
             builder.Services.AddInfrastructure();
 
             // Реализация Application.Abstractions.IApplicationStatusNotifier
             // (абстракция из прикладного слоя, нужна ApplicationService).
-            // Используем ту же SignalR-реализацию, что и Api.Services.IApplicationStatusNotifier.
+            // Один порт, одна реализация SignalR — регистрируем только прикладной контракт.
             builder.Services.AddScoped<CreditCalculator.Application.Abstractions.IApplicationStatusNotifier, CreditCalculator.Api.Services.ApplicationStatusNotifier>();
             builder.Services.AddJwtAuthentication();
             builder.Services.AddAuthRateLimiting();

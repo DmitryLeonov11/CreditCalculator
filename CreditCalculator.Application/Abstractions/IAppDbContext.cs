@@ -15,6 +15,7 @@ public interface IAppDbContext
     DbSet<IdempotencyKey> IdempotencyKeys { get; }
     DbSet<PaymentSchedule> PaymentSchedules { get; }
     DbSet<Document> Documents { get; }
+    DbSet<ExchangeRate> ExchangeRates { get; }
 
     Task<int> SaveChangesAsync(CancellationToken cancellationToken = default);
 }
